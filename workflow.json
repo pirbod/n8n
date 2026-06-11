@@ -1,0 +1,398 @@
+{
+  "name": "Security Triage Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "security-alert",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "11111111-1111-4111-8111-111111111111",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-160, 320],
+      "webhookId": "security-alert-triage"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate the incoming alert and flatten it for the agent.\n// A thrown error here is caught by the Error Trigger workflow.\nconst body = $input.first().json.body ?? $input.first().json;\nconst required = ['alert_id','source','repository','cve','component','severity','description'];\nconst missing = required.filter(f => !body[f]);\nif (missing.length) {\n  throw new Error('Invalid alert payload, missing field(s): ' + missing.join(', '));\n}\nreturn [{ json: {\n  alert_id: body.alert_id,\n  source: body.source,\n  repository: body.repository,\n  cve: body.cve,\n  component: body.component,\n  severity: body.severity,\n  description: body.description,\n  received_at: new Date().toISOString()\n} }];"
+      },
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "Normalize & Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [60, 320]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini",
+          "cachedResultName": "gpt-4o-mini"
+        },
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "id": "33333333-3333-4333-8333-333333333333",
+      "name": "OpenAI Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [300, 560],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI account (placeholder)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "fromJson",
+        "jsonSchemaExample": "{\n  \"classification\": \"CRITICAL_TRAFFIC\",\n  \"priority\": \"High\",\n  \"confidence\": 97,\n  \"needs_human_review\": false,\n  \"false_positive_likely\": false,\n  \"executive_summary\": \"Two-sentence, jargon-free summary for leadership.\",\n  \"technical_summary\": \"Detailed technical context for security engineers.\",\n  \"reproduction_steps\": \"Numbered steps to verify the issue.\",\n  \"remediation_steps\": \"Numbered remediation actions.\",\n  \"jira_summary\": \"Concise ticket title.\",\n  \"jira_description\": \"Full Jira ticket body.\",\n  \"slack_message\": \"Short Slack notification line.\"\n}"
+      },
+      "id": "44444444-4444-4444-8444-444444444444",
+      "name": "Structured Output Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [520, 560]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Evaluate this security alert and return your triage decision as JSON only.\n\n{{ JSON.stringify($json, null, 2) }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "You are an expert security triage agent in an automated SecOps pipeline. You receive a normalized vulnerability alert (alert_id, source, repository, cve, component, severity, description) and must return a single triage decision.\n\nClassify into exactly one track:\n- CRITICAL_TRAFFIC: High/Critical severity affecting core, public-facing, or production services (e.g. payment-gateway-api, checkout, auth, gateways), OR any description of signature bypass, auth bypass, RCE, SSRF, data exfiltration, privilege escalation, or payment manipulation. Requires immediate human intervention.\n- ROUTINE_MAINTENANCE: Medium/Low severity, OR alerts on non-production / internal / test repositories, OR clearly synthetic findings that can be handled asynchronously.\n\nRules:\n- If severity is High/Critical but the production exposure is unclear or undocumented, classify CRITICAL_TRAFFIC and set needs_human_review = true.\n- Set false_positive_likely = true only when the finding is clearly in a non-production/test path with no deployment exposure.\n- Write the executive_summary as exactly two sentences, jargon-free, for leadership.\n- Always include concrete reproduction_steps and remediation_steps, not generic advice.\n- jira_summary is a concise title; jira_description is the full ticket body in plain text.\n- slack_message is a single short line suitable for a Slack channel.\n\nReturn ONLY the JSON object matching the provided schema. Do not add commentary."
+        }
+      },
+      "id": "55555555-5555-4555-8555-555555555555",
+      "name": "AI Triage Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [300, 320],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Guardrail / fallback: if the model returned no valid classification,\n// fail safe to CRITICAL_TRAFFIC + human review instead of crashing.\nconst alert = $('Normalize & Validate').item.json;\nlet d = $json.output ?? $json;\nconst valid = ['CRITICAL_TRAFFIC', 'ROUTINE_MAINTENANCE'];\nif (!d || typeof d !== 'object' || !valid.includes(d.classification)) {\n  d = {\n    classification: 'CRITICAL_TRAFFIC',\n    priority: 'High',\n    confidence: 0,\n    needs_human_review: true,\n    false_positive_likely: false,\n    executive_summary: 'Automated triage could not produce a valid classification for this alert. It has been escalated to CRITICAL as a fail-safe and needs a human decision.',\n    technical_summary: 'Model output was missing or not a recognised classification.',\n    reproduction_steps: 'N/A - manual review required.',\n    remediation_steps: 'Manually review the raw alert and classify by hand.',\n    jira_summary: '[REVIEW REQUIRED] ' + alert.cve + ' in ' + alert.repository,\n    jira_description: 'Automated triage failed to classify this alert.\\n\\n' + JSON.stringify(alert, null, 2),\n    slack_message: 'Triage fail-safe: ' + alert.alert_id + ' escalated to CRITICAL for manual review.'\n  };\n}\nreturn [{ json: { ...d, alert } }];"
+      },
+      "id": "66666666-6666-4666-8666-666666666666",
+      "name": "Validate Decision (Guardrail)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [540, 320]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose"
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.classification }}",
+                    "rightValue": "CRITICAL_TRAFFIC",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Critical"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose"
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.classification }}",
+                    "rightValue": "ROUTINE_MAINTENANCE",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Routine"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "77777777-7777-4777-8777-777777777777",
+      "name": "Route by Classification",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [780, 320]
+    },
+    {
+      "parameters": {
+        "project": "={{ $vars.JIRA_PROJECT_ID }}",
+        "issueType": "={{ $vars.JIRA_ISSUE_TYPE_BUG }}",
+        "summary": "={{ $json.jira_summary }}",
+        "additionalFields": {
+          "labels": ["security", "ai-triage", "critical-traffic"],
+          "priority": "={{ $vars.JIRA_PRIORITY_HIGH }}",
+          "description": "={{ $json.jira_description }}\n\n*Remediation*\n{{ $json.remediation_steps }}\n\n*Reproduction*\n{{ $json.reproduction_steps }}"
+        }
+      },
+      "id": "88888888-8888-4888-8888-888888888888",
+      "name": "Jira: Critical Issue",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [1020, 180],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "REPLACE_WITH_JIRA_CREDENTIAL_ID",
+          "name": "Jira account (placeholder)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#security-oncall",
+          "mode": "name"
+        },
+        "text": "=:rotating_light: *CRITICAL TRAFFIC* - `{{ $('Normalize & Validate').item.json.alert_id }}` in *{{ $('Normalize & Validate').item.json.repository }}*\nCVE: {{ $('Normalize & Validate').item.json.cve }}  |  Severity: {{ $('Normalize & Validate').item.json.severity }}\n\n{{ $('Validate Decision (Guardrail)').item.json.executive_summary }}\n\nJira: {{ $vars.JIRA_BASE_URL }}/browse/{{ $('Jira: Critical Issue').item.json.key }}\n<!subteam^SECURITY_ONCALL> please respond.",
+        "otherOptions": {}
+      },
+      "id": "99999999-9999-4999-8999-999999999999",
+      "name": "Slack: Oncall Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1260, 180],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack account (placeholder)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "project": "={{ $vars.JIRA_PROJECT_ID }}",
+        "issueType": "={{ $vars.JIRA_ISSUE_TYPE_TASK }}",
+        "summary": "={{ $json.jira_summary }}",
+        "additionalFields": {
+          "labels": ["security", "ai-triage", "routine-maintenance"],
+          "priority": "={{ $vars.JIRA_PRIORITY_LOW }}",
+          "description": "={{ $json.jira_description }}\n\n*Remediation*\n{{ $json.remediation_steps }}"
+        }
+      },
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "name": "Jira: Routine Task",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [1020, 460],
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "REPLACE_WITH_JIRA_CREDENTIAL_ID",
+          "name": "Jira account (placeholder)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#security-log",
+          "mode": "name"
+        },
+        "text": "=:information_source: *Routine* - `{{ $('Normalize & Validate').item.json.alert_id }}` in `{{ $('Normalize & Validate').item.json.repository }}` | CVE: {{ $('Normalize & Validate').item.json.cve }} | logged to Jira {{ $('Jira: Routine Task').item.json.key }}. No action required this cycle.",
+        "otherOptions": {}
+      },
+      "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "name": "Slack: Security Log",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1260, 460],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack account (placeholder)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#security-log",
+          "mode": "name"
+        },
+        "text": "=:warning: Triage agent failed for `{{ $('Normalize & Validate').item.json.alert_id }}` ({{ $('Normalize & Validate').item.json.repository }}). The LLM call errored or timed out - alert was NOT auto-routed. Please triage manually.",
+        "otherOptions": {}
+      },
+      "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "name": "Fallback: Triage Failed",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [540, 540],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack account (placeholder)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1500, 320]
+    },
+    {
+      "parameters": {},
+      "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [60, 720]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#security-log",
+          "mode": "name"
+        },
+        "text": "=:x: *Triage workflow error* in `{{ $json.workflow.name }}` (execution {{ $json.execution.id }}): {{ $json.execution.error.message }}",
+        "otherOptions": {}
+      },
+      "id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "name": "Slack: Error Notice",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [300, 720],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack account (placeholder)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## Security Triage Agent\nWebhook -> validate -> AI Agent (LLM + structured output) -> guardrail -> branch to Jira + Slack.\n\n**Before running, set:**\n1. Credentials on the OpenAI, Jira and Slack nodes.\n2. Workflow variables: `JIRA_PROJECT_ID`, `JIRA_ISSUE_TYPE_BUG`, `JIRA_ISSUE_TYPE_TASK`, `JIRA_PRIORITY_HIGH`, `JIRA_PRIORITY_LOW`, `JIRA_BASE_URL`.\n3. In **Settings -> Error Workflow**, select this workflow so the Error Trigger fires on timeouts.",
+        "height": 260,
+        "width": 420
+      },
+      "id": "00000000-0000-4000-8000-000000000000",
+      "name": "Setup Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-160, -20]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [{ "node": "Normalize & Validate", "type": "main", "index": 0 }]
+      ]
+    },
+    "Normalize & Validate": {
+      "main": [
+        [{ "node": "AI Triage Agent", "type": "main", "index": 0 }]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [{ "node": "AI Triage Agent", "type": "ai_languageModel", "index": 0 }]
+      ]
+    },
+    "Structured Output Parser": {
+      "ai_outputParser": [
+        [{ "node": "AI Triage Agent", "type": "ai_outputParser", "index": 0 }]
+      ]
+    },
+    "AI Triage Agent": {
+      "main": [
+        [{ "node": "Validate Decision (Guardrail)", "type": "main", "index": 0 }],
+        [{ "node": "Fallback: Triage Failed", "type": "main", "index": 0 }]
+      ]
+    },
+    "Validate Decision (Guardrail)": {
+      "main": [
+        [{ "node": "Route by Classification", "type": "main", "index": 0 }]
+      ]
+    },
+    "Route by Classification": {
+      "main": [
+        [{ "node": "Jira: Critical Issue", "type": "main", "index": 0 }],
+        [{ "node": "Jira: Routine Task", "type": "main", "index": 0 }]
+      ]
+    },
+    "Jira: Critical Issue": {
+      "main": [
+        [{ "node": "Slack: Oncall Alert", "type": "main", "index": 0 }]
+      ]
+    },
+    "Slack: Oncall Alert": {
+      "main": [
+        [{ "node": "Respond to Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "Jira: Routine Task": {
+      "main": [
+        [{ "node": "Slack: Security Log", "type": "main", "index": 0 }]
+      ]
+    },
+    "Slack: Security Log": {
+      "main": [
+        [{ "node": "Respond to Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fallback: Triage Failed": {
+      "main": [
+        [{ "node": "Respond to Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [{ "node": "Slack: Error Notice", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateId": "security-triage-agent"
+  },
+  "tags": [
+    { "name": "security" },
+    { "name": "ai-triage" }
+  ]
+}
